@@ -1,0 +1,19 @@
+{
+  "name": "the-ship-yard",
+  "version": "1.0.0",
+  "description": "THE SHIP YARD — All-in-One Multi-App Infrastructure (Frontend API, Backend API, Video Socket, SMS Socket, Messenger Socket)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
+    "ws": "^8.23.4"
+  }
+}
