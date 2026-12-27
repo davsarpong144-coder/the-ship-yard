@@ -1,0 +1,7 @@
+name = "the-ship-yard"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[r2_buckets]]
+binding = "MEDIA_VAULT"
+bucket_name = "shipyard-media-vault"
