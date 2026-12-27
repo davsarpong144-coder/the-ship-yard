@@ -188,6 +188,123 @@ app.post("/api/v1/messenger/emit", (req, res) => {
   res.json({ ok: true, channel: "messenger-socket", appId, delivered });
 });
 
+
+// ============================================================================
+// 6. VISUAL SHIPYARD COMMAND DASHBOARD (GET /dashboard)
+// ============================================================================
+app.get("/dashboard", (req, res) => {
+  res.type("html").send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>THE SHIP YARD — Multi-App Infrastructure & 5-Socket Hub</title>
+  <script src="https://tailwindcss.com"></script>
+</head>
+<body class="bg-zinc-950 text-zinc-100 min-h-screen font-sans p-6">
+  <div class="max-w-5xl mx-auto space-y-6">
+    <header class="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5">
+      <div>
+        <div class="text-xs font-black uppercase tracking-widest text-amber-400">Cloudflare Edge + R2 + Multi-App VPS</div>
+        <h1 class="text-3xl font-black tracking-tight mt-1">⚓ THE SHIP YARD</h1>
+        <p class="text-xs text-zinc-400 mt-1">All-in-One Multi-App Infrastructure • Frontend API • Backend API • Video Socket • SMS Socket • Messenger Socket</p>
+      </div>
+      <div id="status-pill" class="px-4 py-2 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-black">
+        ● 5 Engines Online
+      </div>
+    </header>
+
+    <!-- 5 Shipyard Engines Grid -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+      <div class="p-4 rounded-2xl bg-zinc-900 border border-white/10">
+        <div class="text-amber-400 font-black">1. Frontend API</div>
+        <div class="text-zinc-400 mt-1">Multi-App Host & CDN</div>
+        <div class="mt-3 font-mono text-[11px] text-emerald-300">/api/shipyard/apps</div>
+      </div>
+      <div class="p-4 rounded-2xl bg-zinc-900 border border-white/10">
+        <div class="text-sky-400 font-black">2. Backend API</div>
+        <div class="text-zinc-400 mt-1">REST & Data Gateway</div>
+        <div class="mt-3 font-mono text-[11px] text-emerald-300">/api/shipyard/health</div>
+      </div>
+      <div class="p-4 rounded-2xl bg-zinc-900 border border-white/10">
+        <div class="text-purple-400 font-black">3. Video Socket</div>
+        <div class="text-zinc-400 mt-1">WebRTC & Stream WS</div>
+        <div id="vid-peers" class="mt-3 font-mono text-[11px] text-emerald-300">WS /ws/video (0 peers)</div>
+      </div>
+      <div class="p-4 rounded-2xl bg-zinc-900 border border-white/10">
+        <div class="text-emerald-400 font-black">4. SMS Socket</div>
+        <div class="text-zinc-400 mt-1">Arkesel / Hubtel WS</div>
+        <div id="sms-peers" class="mt-3 font-mono text-[11px] text-emerald-300">WS /ws/sms (0 peers)</div>
+      </div>
+      <div class="p-4 rounded-2xl bg-zinc-900 border border-white/10">
+        <div class="text-rose-400 font-black">5. Messenger Socket</div>
+        <div class="text-zinc-400 mt-1">DMs, Typing & Receipts</div>
+        <div id="msg-peers" class="mt-3 font-mono text-[11px] text-emerald-300">WS /ws/messenger (0 peers)</div>
+      </div>
+    </section>
+
+    <!-- Hosted Apps Registry + Quick Dock New App -->
+    <section class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div class="lg:col-span-2 p-5 rounded-3xl bg-zinc-900 border border-white/10 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="font-black text-sm text-amber-300">🚢 Docked Applications</h2>
+          <button onclick="refreshAll()" class="px-3 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-bold">↻ Refresh</button>
+        </div>
+        <div id="apps-list" class="space-y-3 text-xs"></div>
+      </div>
+
+      <form onsubmit="dockNewApp(event)" class="p-5 rounded-3xl bg-zinc-900 border border-amber-400/30 space-y-3 text-xs">
+        <h2 class="font-black text-sm text-amber-300">+ Dock New MVP / App</h2>
+        <input id="appId" required placeholder="App ID (e.g. sokoban-market)" class="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-white" />
+        <input id="appName" required placeholder="Display Name (e.g. Sokoban Market)" class="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-white" />
+        <input id="frontendUrl" placeholder="Frontend URL (https://...)" class="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-white" />
+        <input id="backendUrl" placeholder="Backend URL (https://...)" class="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-white" />
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 font-black">⚓ Dock App Into Shipyard</button>
+        <div id="dock-msg" class="text-[11px] text-emerald-300 font-bold"></div>
+      </form>
+    </section>
+  </div>
+
+  <script>
+    async function refreshAll() {
+      const [hRes, aRes] = await Promise.all([
+        fetch("/api/shipyard/health").then(r => r.json()),
+        fetch("/api/shipyard/apps").then(r => r.json())
+      ]);
+      if (hRes && hRes.sockets) {
+        document.getElementById("vid-peers").textContent = "WS /ws/video (" + hRes.sockets.video_peers + " peers)";
+        document.getElementById("sms-peers").textContent = "WS /ws/sms (" + hRes.sockets.sms_peers + " peers)";
+        document.getElementById("msg-peers").textContent = "WS /ws/messenger (" + hRes.sockets.messenger_peers + " peers)";
+      }
+      const list = document.getElementById("apps-list");
+      list.innerHTML = (aRes.apps || []).map(function(a) { return '<div class="p-4 rounded-2xl bg-black/40 border border-white/10 flex flex-wrap items-center justify-between gap-2"><div><div class="font-black text-white text-sm">' + a.name + ' <span class="text-[10px] font-mono text-amber-300">[' + a.appId + ']</span></div><div class="text-zinc-400 text-[11px] mt-0.5">CDN: ' + a.cdnProvider + ' • Frontend: ' + (a.frontendUrl || "Unified") + ' • Backend: ' + (a.backendUrl || "Unified") + '</div></div><span class="px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 font-black text-[10px] uppercase">' + a.status + '</span></div>'; }).join("");
+    }
+    async function dockNewApp(e) {
+      e.preventDefault();
+      const body = {
+        appId: document.getElementById("appId").value,
+        name: document.getElementById("appName").value,
+        frontendUrl: document.getElementById("frontendUrl").value,
+        backendUrl: document.getElementById("backendUrl").value
+      };
+      const r = await fetch("/api/shipyard/apps/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const d = await r.json();
+      if (d.ok) {
+        document.getElementById("dock-msg").textContent = "✓ Docked " + d.app.name + "!";
+        e.target.reset();
+        refreshAll();
+      }
+    }
+    refreshAll();
+  </script>
+</body>
+</html>`);
+});
+
 const PORT = process.env.PORT || 8080;
 server.listen(PORT, () => {
   console.log("THE SHIP YARD — 5-Engine Multi-App Infrastructure running on port " + PORT);
