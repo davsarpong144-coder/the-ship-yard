@@ -1,3 +1,20 @@
+const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
+const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const multer = require("multer");
+const uploadMem = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
+
+function getR2Client() {
+  const endpoint = (process.env.R2_S3_ENDPOINT || "https://cloudflarestorage.com").trim();
+  const accessKeyId = (process.env.R2_ACCESS_KEY_ID || "").trim();
+  const secretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || "").trim();
+  if (!accessKeyId || !secretAccessKey) return null;
+  return new S3Client({
+    region: "auto",
+    endpoint,
+    credentials: { accessKeyId, secretAccessKey }
+  });
+}
+
 const http = require("http");
 const express = require("express");
 const cors = require("cors");
@@ -303,6 +320,59 @@ app.get("/dashboard", (req, res) => {
   </script>
 </body>
 </html>`);
+});
+
+
+// ============================================================================
+// 5B. CLOUDFLARE R2 ZERO-EGRESS MEDIA & VIDEO STORAGE ENGINE (shipyard-media-vault)
+// ============================================================================
+app.post("/api/v1/storage/r2/presign", async (req, res) => {
+  try {
+    const r2 = getR2Client();
+    if (!r2) return res.status(503).json({ error: "R2 credentials not configured yet (set R2_ACCESS_KEY_ID & R2_SECRET_ACCESS_KEY)." });
+    const appId = String(req.body.appId || "diary-book").trim().toLowerCase();
+    const fileName = String(req.body.fileName || "media.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const contentType = String(req.body.contentType || "application/octet-stream");
+    const bucket = (process.env.R2_BUCKET_NAME || "shipyard-media-vault").trim();
+    const key = appId + "/" + Date.now() + "_" + fileName;
+
+    const cmd = new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: contentType });
+    const uploadUrl = await getSignedUrl(r2, cmd, { expiresIn: 900 });
+    const publicBase = (process.env.R2_PUBLIC_URL || "").replace(/\/$/, "");
+    const publicUrl = publicBase ? (publicBase + "/" + key) : key;
+
+    res.json({ ok: true, bucket, key, uploadUrl, publicUrl, egressCost: "$0.00" });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post("/api/v1/storage/r2/upload", uploadMem.single("file"), async (req, res) => {
+  try {
+    const r2 = getR2Client();
+    if (!r2) return res.status(503).json({ error: "R2 credentials not configured yet." });
+    if (!req.file) return res.status(400).json({ error: "No file uploaded (field name: file)." });
+
+    const appId = String(req.body.appId || "diary-book").trim().toLowerCase();
+    const safeName = String(req.file.originalname || "upload.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const bucket = (process.env.R2_BUCKET_NAME || "shipyard-media-vault").trim();
+    const key = appId + "/" + Date.now() + "_" + safeName;
+
+    await r2.send(new PutObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Body: req.file.buffer,
+      ContentType: req.file.mimetype || "application/octet-stream"
+    }));
+
+    const publicBase = (process.env.R2_PUBLIC_URL || "").replace(/\/$/, "");
+    const publicUrl = publicBase ? (publicBase + "/" + key) : key;
+    broadcastToApp(videoWss, appId, "video-socket", "media:uploaded", { key, publicUrl, bytes: req.file.size });
+
+    res.json({ ok: true, appId, bucket, key, publicUrl, bytes: req.file.size, egressCost: "$0.00" });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 const PORT = process.env.PORT || 8080;
