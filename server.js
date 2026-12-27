@@ -161,7 +161,7 @@ app.post("/api/v1/sms/dispatch", async (req, res) => {
 
   if (arkeselKey) {
     try {
-      const url = "https://arkesel.com" + encodeURIComponent(arkeselKey) +
+      const url = "https://sms.arkesel.com/sms/api?action=send-sms&api_key=" + encodeURIComponent(arkeselKey) +
         "&to=" + encodeURIComponent(digits) + "&from=" + encodeURIComponent(senderId) +
         "&sms=" + encodeURIComponent(message) + "&response=json";
       const r = await fetch(url);
