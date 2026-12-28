@@ -1,3 +1,26 @@
+
+function isSafeTargetUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    if (h === "localhost" || h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")) return false;
+    return true;
+  } catch { return false; }
+}
+
+async function ensureD1Tables(env) {
+  if (!env.DB) return;
+  try {
+    await env.DB.batch([
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS docked_apps (app_id TEXT PRIMARY KEY, name TEXT NOT NULL, runtime_type TEXT DEFAULT 'heavy-container', frontend_url TEXT DEFAULT '', backend_url TEXT DEFAULT '', cdn_provider TEXT DEFAULT 'Cloudflare Edge + R2', status TEXT DEFAULT 'active', created_at TEXT DEFAULT CURRENT_TIMESTAMP)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS sms_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, app_id TEXT NOT NULL, recipient TEXT NOT NULL, provider TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS media_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, app_id TEXT NOT NULL, r2_key TEXT NOT NULL, public_url TEXT NOT NULL, bytes INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)"),
+      env.DB.prepare("INSERT OR IGNORE INTO docked_apps (app_id, name, runtime_type, frontend_url, backend_url, cdn_provider, status) VALUES ('diary-book', 'Diary Book • Inspiring Living Legacy', 'heavy-container', 'https://vercel.app', 'https://onrender.com', 'Cloudflare Edge + R2', 'active')")
+    ]);
+  } catch {}
+}
+
 const DEFAULT_APPS = [
   {
     appId: "diary-book",
@@ -209,6 +232,13 @@ function renderDashboardHtml() {
 }
 
 async function getRegisteredApps(env) {
+  if (env.DB) {
+    try {
+      await ensureD1Tables(env);
+      const res = await env.DB.prepare("SELECT app_id AS appId, name, runtime_type AS runtimeType, frontend_url AS frontendUrl, backend_url AS backendUrl, cdn_provider AS cdnProvider, status FROM docked_apps ORDER BY created_at ASC").all();
+      if (res && Array.isArray(res.results) && res.results.length > 0) return res.results;
+    } catch {}
+  }
   if (env.MEDIA_VAULT) {
     try {
       const obj = await env.MEDIA_VAULT.get("_shipyard/apps_registry.json");
@@ -259,11 +289,36 @@ export default {
     }
 
     // Health & Edge Status API
+    
+    // Dynamic Dispatch Router (/dispatch/:appId/*) with SSRF Firewall
+    if (path.startsWith("/dispatch/")) {
+      const parts = path.split("/");
+      const targetAppId = (parts[2] || "").toLowerCase();
+      const subPath = "/" + parts.slice(3).join("/");
+      const apps = await getRegisteredApps(env);
+      const targetApp = apps.find((a) => a.appId === targetAppId);
+      if (!targetApp || !targetApp.backendUrl) return json({ error: "Unknown or unconfigured target app: " + targetAppId }, 404);
+      if (!isSafeTargetUrl(targetApp.backendUrl)) return json({ error: "Blocked by Shipyard SSRF outbound firewall" }, 403);
+
+      const upstream = targetApp.backendUrl.replace(/\/$/, "") + subPath + url.search;
+      const proxied = await fetch(upstream, {
+        method: request.method,
+        headers: request.headers,
+        body: request.method !== "GET" && request.method !== "HEAD" ? request.body : undefined
+      });
+      const outHeaders = new Headers(proxied.headers);
+      outHeaders.set("X-Shipyard-Dispatch-App", targetAppId);
+      outHeaders.set("X-Shipyard-Runtime", targetApp.runtimeType || "heavy-container");
+      return new Response(proxied.body, { status: proxied.status, headers: outHeaders });
+    }
+
     if (path === "/api/shipyard/health") {
       return json({
         ok: true,
         runtime: "Cloudflare Compute (Workers)",
         r2_bound: Boolean(env.MEDIA_VAULT),
+        d1_bound: Boolean(env.DB),
+        d1_database: "shipyard-core-db",
         bucket: "shipyard-media-vault",
         engines: ["frontend_api", "backend_r2_api", "video_socket", "sms_socket", "messenger_socket"]
       });
@@ -271,6 +326,12 @@ export default {
 
     // Multi-App Registry (10–100+ Apps backed by R2 JSON persistence)
     if (path === "/api/shipyard/apps" && request.method === "GET") {
+      const runtimeType = body.runtimeType === "edge-isolate" ? "edge-isolate" : "heavy-container";
+      if (env.DB) {
+        await ensureD1Tables(env);
+        await env.DB.prepare("INSERT OR REPLACE INTO docked_apps (app_id, name, runtime_type, frontend_url, backend_url, cdn_provider, status) VALUES (?, ?, ?, ?, ?, 'Cloudflare Edge + R2', 'active')")
+          .bind(appId, name, runtimeType, String(body.frontendUrl || "").trim(), String(body.backendUrl || "").trim()).run();
+      }
       const apps = await getRegisteredApps(env);
       return json({ ok: true, apps });
     }

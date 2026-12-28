@@ -5,3 +5,8 @@ compatibility_date = "2026-12-01"
 [[r2_buckets]]
 binding = "MEDIA_VAULT"
 bucket_name = "shipyard-media-vault"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "shipyard-core-db"
+database_id = "39a2b087-4794-4325-b066-a5b31f68b14f"
