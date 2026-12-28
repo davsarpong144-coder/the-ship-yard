@@ -1,4 +1,73 @@
 
+// ============================================================================
+// TWO-TIER EDGE USER CORE:
+// Tier 1: Private Auth Account (accounts) + Stateless HMAC-SHA256 Edge JWT
+// Tier 2: Public Edge Profile (profiles)
+// Tier 3: Owned Apps / Workspaces (docked_apps linked by owner_account_id)
+// ============================================================================
+function b64urlEncode(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64urlDecode(str) {
+  const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4));
+  const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function hashSecret(raw, salt = "shipyard_edge_v1") {
+  const data = new TextEncoder().encode(salt + ":" + raw);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function signEdgeJwt(payload, secret) {
+  const header = b64urlEncode(new TextEncoder().encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
+  const body = b64urlEncode(new TextEncoder().encode(JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + 86400 * 14 })));
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(header + "." + body));
+  return header + "." + body + "." + b64urlEncode(sig);
+}
+
+async function verifyEdgeJwt(token, secret) {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length !== 3) return null;
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify("HMAC", key, b64urlDecode(parts[2]), new TextEncoder().encode(parts[0] + "." + parts[1]));
+    if (!ok) return null;
+    const claims = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
+    if (claims.exp && claims.exp < Math.floor(Date.now() / 1000)) return null;
+    return claims;
+  } catch { return null; }
+}
+
+async function getAuthClaims(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!token) return null;
+  const secret = String(env.JWT_SECRET || "shipyard_default_edge_secret_2026");
+  return await verifyEdgeJwt(token, secret);
+}
+
+async function ensureUserCoreTables(env) {
+  if (!env.DB) return;
+  try {
+    await env.DB.batch([
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, phone_number TEXT DEFAULT '', password_hash TEXT NOT NULL, email_verified INTEGER DEFAULT 0, role TEXT DEFAULT 'user', plan_tier TEXT DEFAULT 'free-edge', billing_country TEXT DEFAULT 'Ghana', api_key_prefix TEXT DEFAULT '', api_key_hash TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at INTEGER NOT NULL)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, account_id TEXT UNIQUE NOT NULL, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, avatar_url TEXT DEFAULT '', bio TEXT DEFAULT '', location TEXT DEFAULT 'Sokoban, Kumasi, Ghana', updated_at INTEGER NOT NULL)"),
+      env.DB.prepare("ALTER TABLE docked_apps ADD COLUMN owner_account_id TEXT DEFAULT 'acc_founder_root'").run ? env.DB.prepare("SELECT 1") : env.DB.prepare("SELECT 1")
+    ]);
+    try { await env.DB.prepare("ALTER TABLE docked_apps ADD COLUMN owner_account_id TEXT DEFAULT 'acc_founder_root'").run(); } catch {}
+  } catch {}
+}
+
+
 function isSafeTargetUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -312,6 +381,123 @@ export default {
       return new Response(proxied.body, { status: proxied.status, headers: outHeaders });
     }
 
+    
+    // ========================================================================
+    // TIER 1 & TIER 2 USER CORE ROUTES (Auth, Account, Public Profile)
+    // ========================================================================
+    if (path === "/api/auth/signup" && request.method === "POST") {
+      if (!env.DB) return json({ error: "D1 database (DB) not bound." }, 503);
+      await ensureUserCoreTables(env);
+      const b = await request.json().catch(() => ({}));
+      const email = String(b.email || "").trim().toLowerCase();
+      const password = String(b.password || "");
+      const displayName = String(b.displayName || b.name || email.split("@")[0] || "Builder").trim();
+      const rawHandle = String(b.username || displayName).toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 20) || "builder";
+      if (!email.includes("@") || password.length < 6) return json({ error: "Valid email and password (6+ chars) required" }, 400);
+
+      const existing = await env.DB.prepare("SELECT id FROM accounts WHERE email = ?").bind(email).first();
+      if (existing) return json({ error: "Account already exists for this email. Please sign in." }, 409);
+
+      const randHex = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
+      const accountId = "acc_" + randHex;
+      const profileId = "prof_" + crypto.randomUUID().replace(/-/g, "").slice(0, 10);
+      const username = rawHandle + "_" + randHex.slice(0, 4);
+      const pwHash = await hashSecret(password, accountId);
+      const apiKeyPlain = "sy_live_" + crypto.randomUUID().replace(/-/g, "");
+      const apiKeyHash = await hashSecret(apiKeyPlain);
+      const now = Date.now();
+
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO accounts (id, email, phone_number, password_hash, role, plan_tier, billing_country, api_key_prefix, api_key_hash, status, created_at) VALUES (?, ?, ?, ?, 'user', 'free-edge', ?, ?, ?, 'active', ?)")
+          .bind(accountId, email, String(b.phone || ""), pwHash, String(b.country || "Ghana"), apiKeyPlain.slice(0, 14) + "...", apiKeyHash, now),
+        env.DB.prepare("INSERT INTO profiles (id, account_id, username, display_name, avatar_url, bio, location, updated_at) VALUES (?, ?, ?, ?, '', ?, ?, ?)")
+          .bind(profileId, accountId, username, displayName, String(b.bio || "Building on THE SHIP YARD"), String(b.location || "Ghana"), now)
+      ]);
+
+      const secret = String(env.JWT_SECRET || "shipyard_default_edge_secret_2026");
+      const token = await signEdgeJwt({ sub: accountId, prof: profileId, usr: username, role: "user" }, secret);
+      return json({
+        ok: true,
+        token,
+        apiKeyOnce: apiKeyPlain,
+        account: { id: accountId, email, planTier: "free-edge", status: "active" },
+        profile: { id: profileId, accountId, username, displayName, bio: "Building on THE SHIP YARD" }
+      });
+    }
+
+    if (path === "/api/auth/login" && request.method === "POST") {
+      if (!env.DB) return json({ error: "D1 database (DB) not bound." }, 503);
+      await ensureUserCoreTables(env);
+      const b = await request.json().catch(() => ({}));
+      const email = String(b.email || "").trim().toLowerCase();
+      const password = String(b.password || "");
+      const acc = await env.DB.prepare("SELECT * FROM accounts WHERE email = ?").bind(email).first();
+      if (!acc) return json({ error: "Invalid email or password" }, 401);
+      const pwHash = await hashSecret(password, acc.id);
+      if (pwHash !== acc.password_hash) return json({ error: "Invalid email or password" }, 401);
+      const prof = await env.DB.prepare("SELECT * FROM profiles WHERE account_id = ?").bind(acc.id).first();
+
+      const secret = String(env.JWT_SECRET || "shipyard_default_edge_secret_2026");
+      const token = await signEdgeJwt({ sub: acc.id, prof: prof?.id || "", usr: prof?.username || "", role: acc.role }, secret);
+      return json({
+        ok: true,
+        token,
+        account: { id: acc.id, email: acc.email, phoneNumber: acc.phone_number, planTier: acc.plan_tier, billingCountry: acc.billing_country, apiKeyPrefix: acc.api_key_prefix, status: acc.status },
+        profile: prof || null
+      });
+    }
+
+    // Private Account & Credentials Overview (JWT Verified in < 2ms)
+    if (path === "/api/account/me" && request.method === "GET") {
+      const claims = await getAuthClaims(request, env);
+      if (!claims) return json({ error: "Unauthorized" }, 401);
+      await ensureUserCoreTables(env);
+      const acc = await env.DB.prepare("SELECT id, email, phone_number, email_verified, role, plan_tier, billing_country, api_key_prefix, status, created_at FROM accounts WHERE id = ?").bind(claims.sub).first();
+      const prof = await env.DB.prepare("SELECT * FROM profiles WHERE account_id = ?").bind(claims.sub).first();
+      const appsRes = await env.DB.prepare("SELECT app_id AS appId, name, runtime_type AS runtimeType, frontend_url AS frontendUrl, backend_url AS backendUrl, status FROM docked_apps WHERE owner_account_id = ?").bind(claims.sub).all();
+      return json({ ok: true, account: acc, profile: prof, ownedApps: appsRes?.results || [] });
+    }
+
+    // Rotate Private Account API Key
+    if (path === "/api/account/rotate-key" && request.method === "POST") {
+      const claims = await getAuthClaims(request, env);
+      if (!claims) return json({ error: "Unauthorized" }, 401);
+      const apiKeyPlain = "sy_live_" + crypto.randomUUID().replace(/-/g, "");
+      const apiKeyHash = await hashSecret(apiKeyPlain);
+      const prefix = apiKeyPlain.slice(0, 14) + "...";
+      await env.DB.prepare("UPDATE accounts SET api_key_prefix = ?, api_key_hash = ? WHERE id = ?").bind(prefix, apiKeyHash, claims.sub).run();
+      return json({ ok: true, apiKeyOnce: apiKeyPlain, apiKeyPrefix: prefix });
+    }
+
+    // Update Public Profile (Tier 2)
+    if (path === "/api/profile" && request.method === "PATCH") {
+      const claims = await getAuthClaims(request, env);
+      if (!claims) return json({ error: "Unauthorized" }, 401);
+      const b = await request.json().catch(() => ({}));
+      const now = Date.now();
+      await env.DB.prepare("UPDATE profiles SET display_name = COALESCE(?, display_name), bio = COALESCE(?, bio), avatar_url = COALESCE(?, avatar_url), location = COALESCE(?, location), updated_at = ? WHERE account_id = ?")
+        .bind(b.displayName ?? null, b.bio ?? null, b.avatarUrl ?? null, b.location ?? null, now, claims.sub).run();
+      const updated = await env.DB.prepare("SELECT * FROM profiles WHERE account_id = ?").bind(claims.sub).first();
+      return json({ ok: true, profile: updated });
+    }
+
+    // Fast Edge-Cached Public Profile Lookup (GET /api/users/:username)
+    if (path.startsWith("/api/users/") && request.method === "GET") {
+      const uname = decodeURIComponent(path.replace("/api/users/", "")).replace(/^@/, "").toLowerCase();
+      if (!env.DB) return json({ error: "DB not bound" }, 503);
+      await ensureUserCoreTables(env);
+      const prof = await env.DB.prepare("SELECT id, account_id AS ownerAccountId, username, display_name AS displayName, avatar_url AS avatarUrl, bio, location, updated_at AS updatedAt FROM profiles WHERE LOWER(username) = ?").bind(uname).first();
+      if (!prof) return json({ error: "Profile not found" }, 404);
+      const apps = await env.DB.prepare("SELECT app_id AS appId, name, runtime_type AS runtimeType, frontend_url AS frontendUrl, status FROM docked_apps WHERE owner_account_id = ?").bind(prof.ownerAccountId).all();
+      return new Response(JSON.stringify({ ok: true, profile: prof, publicApps: apps?.results || [] }), {
+        headers: {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "public, max-age=30, s-maxage=60"
+        }
+      });
+    }
+
     if (path === "/api/shipyard/health") {
       return json({
         ok: true,
@@ -326,11 +512,13 @@ export default {
 
     // Multi-App Registry (10–100+ Apps backed by R2 JSON persistence)
     if (path === "/api/shipyard/apps" && request.method === "GET") {
+      const claims = await getAuthClaims(request, env);
+      const ownerId = claims ? claims.sub : (String(body.ownerAccountId || "acc_founder_root").trim());
       const runtimeType = body.runtimeType === "edge-isolate" ? "edge-isolate" : "heavy-container";
       if (env.DB) {
         await ensureD1Tables(env);
-        await env.DB.prepare("INSERT OR REPLACE INTO docked_apps (app_id, name, runtime_type, frontend_url, backend_url, cdn_provider, status) VALUES (?, ?, ?, ?, ?, 'Cloudflare Edge + R2', 'active')")
-          .bind(appId, name, runtimeType, String(body.frontendUrl || "").trim(), String(body.backendUrl || "").trim()).run();
+        await env.DB.prepare("INSERT OR REPLACE INTO docked_apps (app_id, name, runtime_type, frontend_url, backend_url, cdn_provider, status, owner_account_id) VALUES (?, ?, ?, ?, ?, 'Cloudflare Edge + R2', 'active', ?)")
+          .bind(appId, name, runtimeType, String(body.frontendUrl || "").trim(), String(body.backendUrl || "").trim(), ownerId).run();
       }
       const apps = await getRegisteredApps(env);
       return json({ ok: true, apps });
