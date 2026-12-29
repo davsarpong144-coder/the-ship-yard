@@ -1,4 +1,46 @@
 
+let _clerkJwksCache = null;
+let _clerkJwksAt = 0;
+
+async function verifyClerkToken(request, env) {
+  try {
+    const auth = request.headers.get("Authorization") || "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!token) return null;
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const b64d = (s) => {
+      const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+      const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+      const u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      return u;
+    };
+    const header = JSON.parse(new TextDecoder().decode(b64d(parts[0])));
+    const claims = JSON.parse(new TextDecoder().decode(b64d(parts[1])));
+    if (claims.exp && claims.exp < Math.floor(Date.now() / 1000)) return null;
+
+    if (!_clerkJwksCache || Date.now() - _clerkJwksAt > 3600000) {
+      const res = await fetch(String(env.CLERK_JWKS_URL || "https://key-crow-5406.clerk.accounts.dev/.well-known/jwks.json"));
+      if (!res.ok) return null;
+      _clerkJwksCache = await res.json();
+      _clerkJwksAt = Date.now();
+    }
+    const jwk = (_clerkJwksCache.keys || []).find((k) => k.kid === header.kid) || (_clerkJwksCache.keys || [])[0];
+    if (!jwk) return null;
+
+    const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64d(parts[2]), new TextEncoder().encode(parts[0] + "." + parts[1]));
+    return ok ? claims : null;
+  } catch { return null; }
+}
+
+async function ensureClerkProjectsD1(env) {
+  if (!env.DB) return;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS clerk_projects (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, owner_clerk_id TEXT NOT NULL, slug TEXT NOT NULL, name TEXT NOT NULL, runtime_type TEXT DEFAULT 'edge-isolate', frontend_url TEXT DEFAULT '', backend_url TEXT DEFAULT '', api_key_prefix TEXT DEFAULT '', status TEXT DEFAULT 'active', created_at INTEGER NOT NULL)").run().catch(() => {});
+}
+
+
 // ============================================================================
 // TWO-TIER EDGE USER CORE:
 // Tier 1: Private Auth Account (accounts) + Stateless HMAC-SHA256 Edge JWT
@@ -496,6 +538,36 @@ export default {
           "Cache-Control": "public, max-age=30, s-maxage=60"
         }
       });
+    }
+
+    
+    if (path === "/api/clerk/projects" && request.method === "GET") {
+      const claims = await verifyClerkToken(request, env);
+      if (!claims) return json({ error: "Unauthorized Clerk session" }, 401);
+      if (!env.DB) return json({ ok: true, projects: [] });
+      await ensureClerkProjectsD1(env);
+      const wsId = String(url.searchParams.get("workspaceId") || claims.org_id || claims.sub).trim();
+      const r = await env.DB.prepare("SELECT id, workspace_id AS workspaceId, slug, name, runtime_type AS runtimeType, frontend_url AS frontendUrl, backend_url AS backendUrl, api_key_prefix AS apiKeyPrefix, status FROM clerk_projects WHERE workspace_id = ? ORDER BY created_at DESC").bind(wsId).all();
+      return json({ ok: true, workspaceId: wsId, projects: r?.results || [] });
+    }
+
+    if (path === "/api/clerk/projects" && request.method === "POST") {
+      const claims = await verifyClerkToken(request, env);
+      if (!claims) return json({ error: "Unauthorized Clerk session" }, 401);
+      if (!env.DB) return json({ error: "D1 database not bound" }, 503);
+      await ensureClerkProjectsD1(env);
+      const b = await request.json().catch(() => ({}));
+      const wsId = String(b.workspaceId || claims.org_id || claims.sub).trim();
+      const name = String(b.name || "").trim();
+      const slug = String(b.slug || name).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "");
+      if (!wsId || !name || !slug) return json({ error: "workspaceId, name, and slug are required" }, 400);
+      const prjId = "prj_" + crypto.randomUUID().replace(/-/g, "").slice(0, 10);
+      const keyPlain = "sy_prj_" + crypto.randomUUID().replace(/-/g, "");
+      const prefix = keyPlain.slice(0, 15) + "...";
+      const rt = b.runtimeType === "heavy-container" ? "heavy-container" : "edge-isolate";
+      await env.DB.prepare("INSERT INTO clerk_projects (id, workspace_id, owner_clerk_id, slug, name, runtime_type, frontend_url, backend_url, api_key_prefix, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)")
+        .bind(prjId, wsId, claims.sub, slug, name, rt, String(b.frontendUrl || "").trim(), String(b.backendUrl || "").trim(), prefix, Date.now()).run();
+      return json({ ok: true, apiKeyOnce: keyPlain, project: { id: prjId, workspaceId: wsId, slug, name, runtimeType: rt, apiKeyPrefix: prefix, status: "active" } });
     }
 
     if (path === "/api/shipyard/health") {
